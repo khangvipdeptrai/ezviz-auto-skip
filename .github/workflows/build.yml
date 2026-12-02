@@ -1,7 +1,10 @@
 name: Build APK
 on:
   push:
+    branches: ['**']
   workflow_dispatch:
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -544,7 +547,14 @@ jobs:
         with:
           gradle-version: 8.9
       - run: gradle assembleDebug --no-daemon
-      - uses: actions/upload-artifact@v4
-        with:
-          name: AutoContinue-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+      - name: Publish APK to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk AutoContinue.apk
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest AutoContinue.apk --clobber
+          else
+            gh release create latest AutoContinue.apk --title AutoContinue --notes 'APK moi nhat' --target "$GITHUB_SHA"
+          fi
