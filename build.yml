@@ -1,0 +1,550 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create project files
+        run: |
+          mkdir -p 'app'
+          cat > 'app/build.gradle.kts' <<'EOF_FILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.autocontinue"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.autocontinue"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF_FILE
+          mkdir -p 'app/src/main'
+          cat > 'app/src/main/AndroidManifest.xml' <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+              <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+              <uses-feature android:name="android.software.leanback" android:required="false" />
+
+              <application
+                  android:allowBackup="false"
+                  android:icon="@drawable/ic_launcher"
+                  android:banner="@drawable/banner"
+                  android:label="@string/app_name"
+                  android:theme="@android:style/Theme.Black.NoTitleBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                          <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".AutoContinueService"
+                      android:exported="true"
+                      android:label="@string/app_name"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+              </application>
+          </manifest>
+          EOF_FILE
+          mkdir -p 'app/src/main/java/com/example/autocontinue'
+          cat > 'app/src/main/java/com/example/autocontinue/AutoContinueService.kt' <<'EOF_FILE'
+          package com.example.autocontinue
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.graphics.Path
+          import android.graphics.Rect
+          import android.os.Handler
+          import android.os.Looper
+          import android.os.SystemClock
+          import android.view.accessibility.AccessibilityEvent
+          import android.view.accessibility.AccessibilityNodeInfo
+          import java.text.Normalizer
+
+          const val DEFAULT_PKG = "ezviz"
+          const val DEFAULT_KW =
+              "Tiếp tục,Tiếp tục phát,Tiếp tục xem,Xem tiếp,Continue,Resume,Continue playing,Resume playing"
+
+          class AutoContinueService : AccessibilityService() {
+
+              private val handler = Handler(Looper.getMainLooper())
+              private val prefs get() = getSharedPreferences("cfg", MODE_PRIVATE)
+
+              private var lastScan = 0L
+              private var lastClick = 0L
+              private var lastTap = 0L
+              private var consecutive = 0
+              private var found: AccessibilityNodeInfo? = null
+              private val seen = LinkedHashSet<String>()
+              private var seenDirty = false
+
+              private val loop = object : Runnable {
+                  override fun run() {
+                      try {
+                          scan()
+                          periodicTap()
+                      } catch (_: Exception) {
+                      }
+                      handler.postDelayed(this, 250)
+                  }
+              }
+
+              override fun onServiceConnected() {
+                  super.onServiceConnected()
+                  prefs.getString("seen", "")?.split("\n")?.filter { it.isNotBlank() }?.let { seen.addAll(it) }
+                  handler.removeCallbacks(loop)
+                  handler.post(loop)
+              }
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+                  val pkg = event?.packageName?.toString() ?: return
+                  if (!pkgMatches(pkg)) return
+                  try {
+                      scan()
+                  } catch (_: Exception) {
+                  }
+              }
+
+              override fun onInterrupt() {}
+
+              override fun onDestroy() {
+                  handler.removeCallbacksAndMessages(null)
+                  super.onDestroy()
+              }
+
+              // ---------- helpers ----------
+
+              private fun norm(s: String): String =
+                  Normalizer.normalize(s, Normalizer.Form.NFC).trim().lowercase()
+
+              private fun pkgMatches(pkg: String): Boolean {
+                  if (pkg == packageName) return false
+                  val filters = (prefs.getString("pkg", DEFAULT_PKG) ?: DEFAULT_PKG)
+                      .split(",").map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+                  val p = pkg.lowercase()
+                  return filters.any { p.contains(it) }
+              }
+
+              private fun keywords(): List<String> =
+                  (prefs.getString("kw", DEFAULT_KW) ?: DEFAULT_KW)
+                      .split(",").map { norm(it) }.filter { it.isNotEmpty() }
+
+              // ---------- scan & click ----------
+
+              private fun scan() {
+                  val now = SystemClock.uptimeMillis()
+                  if (now - lastScan < 100) return
+                  lastScan = now
+
+                  val root = rootInActiveWindow ?: return
+                  val pkg = root.packageName?.toString() ?: return
+                  if (!pkgMatches(pkg)) return
+
+                  found = null
+                  walk(root, keywords(), 0)
+
+                  if (seenDirty) {
+                      prefs.edit().putString("seen", seen.joinToString("\n")).putString("lastPkg", pkg).apply()
+                      seenDirty = false
+                  }
+
+                  val target = found ?: return
+                  if (now - lastClick < 700) return
+                  consecutive = if (now - lastClick < 6000) consecutive + 1 else 0
+                  lastClick = now
+                  clickNode(target, useGesture = consecutive % 2 == 1)
+                  prefs.edit()
+                      .putInt("clicks", prefs.getInt("clicks", 0) + 1)
+                      .putLong("lastClickAt", System.currentTimeMillis())
+                      .apply()
+              }
+
+              private fun walk(n: AccessibilityNodeInfo?, kws: List<String>, depth: Int) {
+                  if (n == null || depth > 40) return
+                  val label = (n.text?.toString() ?: n.contentDescription?.toString() ?: "").trim()
+                  if (label.isNotEmpty() && label.length <= 60) {
+                      val entry = (if (n.isClickable) "* " else "  ") + label
+                      if (seen.size < 200 && seen.add(entry)) seenDirty = true
+                      if (found == null) {
+                          val r = Rect()
+                          n.getBoundsInScreen(r)
+                          val key = norm(label).trimEnd('.', '!', '?', ':', ' ')
+                          if (key in kws && r.width() > 0 && r.height() > 0) found = n
+                      }
+                  }
+                  for (i in 0 until n.childCount) walk(n.getChild(i), kws, depth + 1)
+              }
+
+              private fun clickNode(node: AccessibilityNodeInfo, useGesture: Boolean) {
+                  if (!useGesture) {
+                      var cur: AccessibilityNodeInfo? = node
+                      var d = 0
+                      while (cur != null && d < 6) {
+                          if (cur.isClickable && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return
+                          cur = cur.parent
+                          d++
+                      }
+                  }
+                  val r = Rect()
+                  node.getBoundsInScreen(r)
+                  tap(r.centerX().toFloat(), r.centerY().toFloat())
+              }
+
+              private fun tap(x: Float, y: Float) {
+                  val path = Path().apply { moveTo(x, y) }
+                  val gesture = GestureDescription.Builder()
+                      .addStroke(GestureDescription.StrokeDescription(path, 0, 80))
+                      .build()
+                  dispatchGesture(gesture, null, null)
+              }
+
+              // Dự phòng: định kỳ chạm 1 điểm khi app camera đang mở
+              private fun periodicTap() {
+                  val sec = prefs.getInt("tapSec", 0)
+                  if (sec <= 0) return
+                  val now = SystemClock.uptimeMillis()
+                  if (now - lastTap < sec * 1000L) return
+                  val pkg = rootInActiveWindow?.packageName?.toString() ?: return
+                  if (!pkgMatches(pkg)) return
+                  lastTap = now
+                  val dm = resources.displayMetrics
+                  val x = dm.widthPixels * prefs.getInt("tapX", 50) / 100f
+                  val y = dm.heightPixels * prefs.getInt("tapY", 50) / 100f
+                  tap(x, y)
+              }
+          }
+          EOF_FILE
+          mkdir -p 'app/src/main/java/com/example/autocontinue'
+          cat > 'app/src/main/java/com/example/autocontinue/MainActivity.kt' <<'EOF_FILE'
+          package com.example.autocontinue
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.text.format.DateFormat
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.TextView
+          import android.widget.Toast
+          import java.util.Date
+
+          class MainActivity : Activity() {
+
+              private val prefs by lazy { getSharedPreferences("cfg", MODE_PRIVATE) }
+              private lateinit var tvState: TextView
+              private lateinit var tvLogHead: TextView
+              private lateinit var tvLog: TextView
+              private lateinit var etPkg: EditText
+              private lateinit var etKw: EditText
+              private lateinit var etTapSec: EditText
+              private lateinit var etTapX: EditText
+              private lateinit var etTapY: EditText
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_main)
+
+                  tvState = findViewById(R.id.tvState)
+                  tvLogHead = findViewById(R.id.tvLogHead)
+                  tvLog = findViewById(R.id.tvLog)
+                  etPkg = findViewById(R.id.etPkg)
+                  etKw = findViewById(R.id.etKw)
+                  etTapSec = findViewById(R.id.etTapSec)
+                  etTapX = findViewById(R.id.etTapX)
+                  etTapY = findViewById(R.id.etTapY)
+
+                  etPkg.setText(prefs.getString("pkg", DEFAULT_PKG))
+                  etKw.setText(prefs.getString("kw", DEFAULT_KW))
+                  etTapSec.setText(prefs.getInt("tapSec", 0).toString())
+                  etTapX.setText(prefs.getInt("tapX", 50).toString())
+                  etTapY.setText(prefs.getInt("tapY", 50).toString())
+
+                  findViewById<Button>(R.id.btnAccess).setOnClickListener {
+                      try {
+                          startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                      } catch (e: Exception) {
+                          toast("TV không mở được Trợ năng, xem README để bật bằng adb")
+                      }
+                  }
+                  findViewById<Button>(R.id.btnOpen).setOnClickListener { openCameraApp() }
+                  findViewById<Button>(R.id.btnSave).setOnClickListener { save() }
+                  findViewById<Button>(R.id.btnRefresh).setOnClickListener { refresh() }
+                  findViewById<Button>(R.id.btnClear).setOnClickListener {
+                      prefs.edit().remove("seen").putInt("clicks", 0).apply()
+                      refresh()
+                  }
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  refresh()
+              }
+
+              private fun save() {
+                  prefs.edit()
+                      .putString("pkg", etPkg.text.toString().trim().ifEmpty { DEFAULT_PKG })
+                      .putString("kw", etKw.text.toString().trim().ifEmpty { DEFAULT_KW })
+                      .putInt("tapSec", etTapSec.text.toString().toIntOrNull() ?: 0)
+                      .putInt("tapX", (etTapX.text.toString().toIntOrNull() ?: 50).coerceIn(0, 100))
+                      .putInt("tapY", (etTapY.text.toString().toIntOrNull() ?: 50).coerceIn(0, 100))
+                      .apply()
+                  toast("Đã lưu")
+              }
+
+              private fun serviceEnabled(): Boolean {
+                  val s = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+                  return s?.contains("$packageName/", ignoreCase = true) == true
+              }
+
+              private fun refresh() {
+                  val clicks = prefs.getInt("clicks", 0)
+                  val last = prefs.getLong("lastClickAt", 0L)
+                  val lastStr = if (last > 0) DateFormat.format("dd/MM HH:mm:ss", Date(last)).toString() else "chưa có"
+                  tvState.text = "Dịch vụ: " + (if (serviceEnabled()) "ĐANG BẬT" else "CHƯA BẬT") +
+                          "\nĐã tự bấm: $clicks lần (lần cuối: $lastStr)" +
+                          "\nApp nhận diện gần nhất: " + (prefs.getString("lastPkg", "chưa có"))
+                  tvLogHead.text = "Các chữ đã thấy trong app camera (* = bấm được):"
+                  val seen = prefs.getString("seen", "").orEmpty()
+                  tvLog.text = if (seen.isBlank()) "(chưa có - hãy bật dịch vụ, mở app camera rồi quay lại đây)" else seen
+              }
+
+              private fun openCameraApp() {
+                  val filters = etPkg.text.toString().split(",").map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+                  val pm = packageManager
+                  val hit = pm.getInstalledApplications(0).firstOrNull { a ->
+                      a.packageName != packageName && filters.any {
+                          a.packageName.lowercase().contains(it) ||
+                                  pm.getApplicationLabel(a).toString().lowercase().contains(it)
+                      }
+                  }
+                  if (hit == null) {
+                      toast("Không tìm thấy app khớp '${filters.joinToString()}'. Đổi ô lọc tên gói.")
+                      return
+                  }
+                  val intent = pm.getLaunchIntentForPackage(hit.packageName)
+                      ?: pm.getLeanbackLaunchIntentForPackage(hit.packageName)
+                  if (intent == null) {
+                      toast("Tìm thấy ${hit.packageName} nhưng không mở được")
+                      return
+                  }
+                  toast("Mở ${hit.packageName}")
+                  startActivity(intent)
+              }
+
+              private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+          }
+          EOF_FILE
+          mkdir -p 'app/src/main/res/drawable'
+          cat > 'app/src/main/res/drawable/banner.xml' <<'EOF_FILE'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="320dp" android:height="180dp"
+              android:viewportWidth="320" android:viewportHeight="180">
+              <path android:fillColor="#2E7D32" android:pathData="M0,0h320v180h-320z"/>
+              <path android:fillColor="#FFFFFF" android:pathData="M110,50L110,130L170,90z"/>
+              <path android:fillColor="#FFFFFF" android:pathData="M180,50L180,130L240,90z"/>
+          </vector>
+          EOF_FILE
+          mkdir -p 'app/src/main/res/drawable'
+          cat > 'app/src/main/res/drawable/ic_launcher.xml' <<'EOF_FILE'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="96dp" android:height="96dp"
+              android:viewportWidth="96" android:viewportHeight="96">
+              <path android:fillColor="#2E7D32" android:pathData="M0,0h96v96h-96z"/>
+              <path android:fillColor="#FFFFFF" android:pathData="M22,26L22,70L46,48z"/>
+              <path android:fillColor="#FFFFFF" android:pathData="M50,26L50,70L74,48z"/>
+          </vector>
+          EOF_FILE
+          mkdir -p 'app/src/main/res/layout'
+          cat > 'app/src/main/res/layout/activity_main.xml' <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:fillViewport="true">
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:orientation="vertical"
+                  android:padding="32dp">
+
+                  <TextView
+                      android:id="@+id/tvState"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:textColor="#FFFFFF"
+                      android:textSize="20sp" />
+
+                  <Button
+                      android:id="@+id/btnAccess"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="1. Mở cài đặt Trợ năng (bật 'Auto Tiếp Tục')" />
+
+                  <Button
+                      android:id="@+id/btnOpen"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="2. Mở app camera" />
+
+                  <TextView
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="16dp"
+                      android:text="Cài đặt (thường không cần đổi):"
+                      android:textColor="#AAAAAA" />
+
+                  <EditText
+                      android:id="@+id/etPkg"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:hint="Lọc tên gói app (mặc định: ezviz)"
+                      android:inputType="textNoSuggestions"
+                      android:maxLines="1" />
+
+                  <EditText
+                      android:id="@+id/etKw"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:hint="Chữ trên nút cần bấm, cách nhau dấu phẩy"
+                      android:inputType="textNoSuggestions" />
+
+                  <EditText
+                      android:id="@+id/etTapSec"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:hint="Dự phòng: cứ N giây chạm màn hình 1 lần (0 = tắt)"
+                      android:inputType="number"
+                      android:maxLines="1" />
+
+                  <EditText
+                      android:id="@+id/etTapX"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:hint="Vị trí chạm ngang % (50 = giữa)"
+                      android:inputType="number"
+                      android:maxLines="1" />
+
+                  <EditText
+                      android:id="@+id/etTapY"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:hint="Vị trí chạm dọc % (50 = giữa)"
+                      android:inputType="number"
+                      android:maxLines="1" />
+
+                  <Button
+                      android:id="@+id/btnSave"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="Lưu cài đặt" />
+
+                  <TextView
+                      android:id="@+id/tvLogHead"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="16dp"
+                      android:textColor="#AAAAAA" />
+
+                  <TextView
+                      android:id="@+id/tvLog"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:textColor="#FFFFFF" />
+
+                  <Button
+                      android:id="@+id/btnRefresh"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="Làm mới" />
+
+                  <Button
+                      android:id="@+id/btnClear"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="Xóa log" />
+              </LinearLayout>
+          </ScrollView>
+          EOF_FILE
+          mkdir -p 'app/src/main/res/values'
+          cat > 'app/src/main/res/values/strings.xml' <<'EOF_FILE'
+          <resources>
+              <string name="app_name">Auto Tiếp Tục</string>
+              <string name="service_desc">Tự động bấm nút Tiếp tục trong app camera khi video bị tạm dừng.</string>
+          </resources>
+          EOF_FILE
+          mkdir -p 'app/src/main/res/xml'
+          cat > 'app/src/main/res/xml/accessibility_config.xml' <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagIncludeNotImportantViews|flagReportViewIds"
+              android:canRetrieveWindowContent="true"
+              android:canPerformGestures="true"
+              android:notificationTimeout="30"
+              android:description="@string/service_desc" />
+          EOF_FILE
+          cat > 'build.gradle.kts' <<'EOF_FILE'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_FILE
+          cat > 'gradle.properties' <<'EOF_FILE'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF_FILE
+          cat > 'settings.gradle.kts' <<'EOF_FILE'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "AutoContinue"
+          include(":app")
+          EOF_FILE
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+      - run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AutoContinue-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
