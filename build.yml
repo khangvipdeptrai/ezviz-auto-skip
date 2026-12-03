@@ -1,0 +1,381 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+      - name: Tao project
+        run: |
+          mkdir -p app/src/main/java/com/ezauto/app app/src/main/res/xml app/src/main/res/values
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "EzAuto"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.ezauto.app"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.ezauto.app"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+              <application android:allowBackup="false" android:label="EZ Auto"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                          <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".AutoService" android:exported="false" android:label="EZ Auto"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data android:name="android.accessibilityservice" android:resource="@xml/a11y" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/res/xml/a11y.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagReportViewIds|flagIncludeNotImportantViews"
+              android:canRetrieveWindowContent="true"
+              android:canPerformGestures="true"
+              android:notificationTimeout="100"
+              android:description="@string/d" />
+          EOF
+          cat > app/src/main/res/values/s.xml <<'EOF'
+          <resources>
+              <string name="d">Tự động bấm nút “Tiếp tục” trong ứng dụng EZVIZ.</string>
+          </resources>
+          EOF
+          cat > app/src/main/java/com/ezauto/app/EzAuto.kt <<'EOF'
+          package com.ezauto.app
+
+          import android.accessibilityservice.*
+          import android.animation.*
+          import android.app.Activity
+          import android.content.*
+          import android.graphics.*
+          import android.graphics.drawable.GradientDrawable
+          import android.os.*
+          import android.provider.Settings
+          import android.text.*
+          import android.view.*
+          import android.view.accessibility.*
+          import android.widget.*
+          import java.util.concurrent.*
+          import java.util.concurrent.atomic.AtomicInteger
+
+          const val DEF_KEYS = "Tiếp tục, Continue, Resume, Play, Phát, Retry, Thử lại"
+
+          class AutoService : AccessibilityService() {
+              companion object {
+                  @Volatile var up = false
+                  @Volatile var want = false
+                  @Volatile var dump = ""
+                  val clicks = AtomicInteger()
+              }
+
+              private val pool = Executors.newCachedThreadPool()
+              private val busy = ConcurrentHashMap.newKeySet<String>()
+              private val last = ConcurrentHashMap<String, Long>()
+              private val running = AtomicInteger()
+              private val lock = Any()
+
+              override fun onServiceConnected() {
+                  up = true
+                  Thread {
+                      while (up) {
+                          try { scan() } catch (e: Throwable) {}
+                          SystemClock.sleep(300)
+                      }
+                  }.start()
+              }
+
+              override fun onUnbind(i: Intent?): Boolean { up = false; return super.onUnbind(i) }
+              override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
+              override fun onInterrupt() {}
+
+              private fun list(s: String?) = (s ?: "").split(",").map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+
+              private fun scan() {
+                  val sp = getSharedPreferences("e", 0)
+                  val root = rootInActiveWindow ?: return
+                  if (!(root.packageName ?: "").contains("ezviz", true)) return
+                  if (want) {
+                      want = false
+                      dump = StringBuilder().also { dumpTree(root, it, 0) }.toString()
+                  }
+                  if (!sp.getBoolean("on", false)) return
+                  val keys = list(sp.getString("k2", DEF_KEYS))
+                  val ids = list(sp.getString("i", ""))
+                  val max = sp.getInt("t", 4)
+                  val hits = ArrayList<AccessibilityNodeInfo>()
+                  find(root, keys, ids, hits)
+                  for (h in hits) {
+                      val t = generateSequence(h) { it.parent }.take(6).firstOrNull { it.isClickable } ?: h
+                      val r = Rect()
+                      t.getBoundsInScreen(r)
+                      val key = "${t.viewIdResourceName}$r"
+                      if (r.isEmpty || System.currentTimeMillis() - (last[key] ?: 0L) < 1000 || running.get() >= max || !busy.add(key)) continue
+                      running.incrementAndGet()
+                      pool.execute {
+                          try {
+                              if (!t.performAction(AccessibilityNodeInfo.ACTION_CLICK)) tap(r)
+                              clicks.incrementAndGet()
+                              last[key] = System.currentTimeMillis()
+                              SystemClock.sleep(1000) // bấm xong chờ 1 giây mới bấm tiếp
+                          } catch (e: Throwable) {
+                          } finally {
+                              busy.remove(key)
+                              running.decrementAndGet()
+                          }
+                      }
+                  }
+              }
+
+              private fun find(n: AccessibilityNodeInfo?, k: List<String>, ids: List<String>, out: MutableList<AccessibilityNodeInfo>) {
+                  if (n == null) return
+                  val t = (n.text?.takeIf { it.isNotBlank() } ?: n.contentDescription)?.toString()?.trim()?.lowercase() ?: ""
+                  val id = n.viewIdResourceName?.substringAfterLast('/')?.lowercase() ?: ""
+                  val hit = k.any { t == it || (it.length > 5 && t.isNotEmpty() && t.length <= it.length + 8 && t.contains(it)) } ||
+                      (id.isNotEmpty() && ids.any { id.contains(it) })
+                  if (n.isVisibleToUser && hit) out.add(n)
+                  for (i in 0 until n.childCount) find(n.getChild(i), k, ids, out)
+              }
+
+              private fun dumpTree(n: AccessibilityNodeInfo?, sb: StringBuilder, d: Int) {
+                  if (n == null || sb.length > 6000) return
+                  if (n.isVisibleToUser && (n.isClickable || n.text != null || n.contentDescription != null || n.viewIdResourceName != null)) {
+                      val cls = (n.className ?: "").toString().substringAfterLast('.')
+                      val id = n.viewIdResourceName?.substringAfterLast('/') ?: "-"
+                      sb.append(" ".repeat(minOf(d, 6))).append("$cls id=$id t=${n.text ?: ""} d=${n.contentDescription ?: ""}")
+                      if (n.isClickable) sb.append(" [click]")
+                      sb.append('\n')
+                  }
+                  for (i in 0 until n.childCount) dumpTree(n.getChild(i), sb, d + 1)
+              }
+
+              private fun tap(r: Rect) = synchronized(lock) {
+                  val p = Path().apply { moveTo(r.exactCenterX(), r.exactCenterY()) }
+                  dispatchGesture(GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(p, 0, 50)).build(), null, null)
+                  SystemClock.sleep(80)
+              }
+          }
+
+          class Sw(c: Context) : View(c) {
+              var on = false
+              var f = 0f
+              var cb: ((Boolean) -> Unit)? = null
+              private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val z = c.resources.displayMetrics.density
+
+              init {
+                  setLayerType(LAYER_TYPE_SOFTWARE, null)
+                  setOnClickListener {
+                      performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                      set(!on)
+                      cb?.invoke(on)
+                  }
+              }
+
+              fun set(v: Boolean, anim: Boolean = true) {
+                  on = v
+                  val to = if (v) 1f else 0f
+                  if (!anim) { f = to; invalidate(); return }
+                  ValueAnimator.ofFloat(f, to).apply {
+                      duration = 200
+                      addUpdateListener { f = it.animatedValue as Float; invalidate() }
+                      start()
+                  }
+              }
+
+              override fun onMeasure(w: Int, h: Int) = setMeasuredDimension((51 * z).toInt(), (31 * z).toInt())
+
+              override fun onDraw(cv: Canvas) {
+                  val w = width.toFloat()
+                  val h = height.toFloat()
+                  val m = 2 * z
+                  val r = h / 2 - m
+                  p.clearShadowLayer()
+                  p.color = ArgbEvaluator().evaluate(f, 0xFFE9E9EA.toInt(), 0xFF34C759.toInt()) as Int
+                  cv.drawRoundRect(0f, 0f, w, h, h / 2, h / 2, p)
+                  p.color = Color.WHITE
+                  p.setShadowLayer(3 * z, 0f, 1.5f * z, 0x40000000)
+                  cv.drawCircle(m + r + f * (w - 2 * m - 2 * r), h / 2, r, p)
+              }
+          }
+
+          class MainActivity : Activity() {
+              private val bg = Color.parseColor("#F2F2F7")
+              private val gray = Color.parseColor("#8E8E93")
+              private val hd = Handler(Looper.getMainLooper())
+              private lateinit var st: TextView
+              private lateinit var cnt: TextView
+              private lateinit var dmp: TextView
+              private val tick = object : Runnable {
+                  override fun run() {
+                      st.text = if (AutoService.up) "Đã bật" else "Chưa bật"
+                      st.setTextColor(Color.parseColor(if (AutoService.up) "#34C759" else "#FF3B30"))
+                      cnt.text = "${AutoService.clicks.get()}"
+                      val x = AutoService.dump
+                      if (x.isNotEmpty() && dmp.text.toString() != x) dmp.text = x
+                      hd.postDelayed(this, 500)
+                  }
+              }
+
+              private fun d(v: Int) = (v * resources.displayMetrics.density).toInt()
+              private fun sp() = getSharedPreferences("e", 0)
+              private fun lp(t: Int = 0) = LinearLayout.LayoutParams(-1, -2).apply { topMargin = d(t) }
+              private fun rr(c: Int, r: Int) = GradientDrawable().apply { setColor(c); cornerRadius = d(r).toFloat() }
+
+              private fun tv(s: String, z: Float, c: Int = Color.BLACK, b: Boolean = false) = TextView(this).apply {
+                  text = s
+                  textSize = z
+                  setTextColor(c)
+                  if (b) typeface = Typeface.DEFAULT_BOLD
+              }
+
+              private fun card(vararg v: View) = LinearLayout(this).apply {
+                  orientation = LinearLayout.VERTICAL
+                  background = rr(Color.WHITE, 12)
+                  v.forEachIndexed { i, x ->
+                      if (i > 0) addView(View(context).apply { setBackgroundColor(Color.parseColor("#D1D1D6")) }, LinearLayout.LayoutParams(-1, 1).apply { leftMargin = d(16) })
+                      addView(x)
+                  }
+              }
+
+              private fun row(t: String, v: View, w: Float = 0f) = LinearLayout(this).apply {
+                  gravity = Gravity.CENTER_VERTICAL
+                  minimumHeight = d(48)
+                  setPadding(d(16), d(8), d(16), d(8))
+                  addView(tv(t, 17f), LinearLayout.LayoutParams(0, -2, 1f))
+                  addView(v, LinearLayout.LayoutParams(if (w > 0) 0 else -2, -2, w))
+              }
+
+              private fun stepper(f: (Int) -> Unit) = LinearLayout(this).apply {
+                  gravity = Gravity.CENTER_VERTICAL
+                  background = rr(Color.parseColor("#EEEEF0"), 8)
+                  for (s in listOf("−" to -1, "+" to 1)) {
+                      addView(tv(s.first, 22f).apply { gravity = Gravity.CENTER; setOnClickListener { f(s.second) } }, LinearLayout.LayoutParams(d(46), d(32)))
+                  }
+              }
+
+              private fun field(key: String, def: String) = EditText(this).apply {
+                  background = null
+                  setText(sp().getString(key, def))
+                  setTextColor(gray)
+                  setSingleLine()
+                  textSize = 16f
+                  gravity = Gravity.END
+                  addTextChangedListener(object : TextWatcher {
+                      override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                      override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                      override fun afterTextChanged(s: Editable?) { sp().edit().putString(key, s.toString()).apply() }
+                  })
+              }
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  window.statusBarColor = bg
+                  window.navigationBarColor = bg
+                  window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+
+                  val sw = Sw(this).apply {
+                      set(sp().getBoolean("on", false), false)
+                      cb = { v ->
+                          sp().edit().putBoolean("on", v).apply()
+                          if (v && !AutoService.up) {
+                              Toast.makeText(this@MainActivity, "Hãy bật EZ Auto trong Trợ năng", Toast.LENGTH_LONG).show()
+                              startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                          }
+                      }
+                  }
+                  st = tv("", 17f)
+                  cnt = tv("0", 17f, gray)
+                  val acc = row("Trợ năng", LinearLayout(this).apply { addView(st); addView(tv("  ›", 22f, gray)) })
+                  acc.setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+
+                  val tt = tv("", 17f, gray)
+                  fun show() { tt.text = "${sp().getInt("t", 4)} luồng" }
+                  show()
+                  val threads = row("Số luồng", LinearLayout(this).apply {
+                      gravity = Gravity.CENTER_VERTICAL
+                      addView(tt, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = d(12) })
+                      addView(stepper { x -> sp().edit().putInt("t", (sp().getInt("t", 4) + x).coerceIn(1, 8)).apply(); show() })
+                  })
+
+                  dmp = tv("Chưa có dữ liệu.", 11f, gray).apply {
+                      typeface = Typeface.MONOSPACE
+                      setTextIsSelectable(true)
+                      setPadding(d(16), d(8), d(16), d(12))
+                  }
+                  val probe = row("Dò giao diện EZVIZ", tv("›", 22f, gray))
+                  probe.setOnClickListener {
+                      AutoService.dump = ""
+                      AutoService.want = true
+                      dmp.text = "Đang chờ… mở EZVIZ vài giây rồi quay lại đây."
+                      Toast.makeText(this, "Mở EZVIZ vài giây rồi quay lại", Toast.LENGTH_LONG).show()
+                  }
+
+                  val col = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(d(16), d(16), d(16), d(32))
+                      addView(tv("EZ Auto", 34f, b = true))
+                      addView(tv("Tự động bấm “Tiếp tục” / nút ▶ trong EZVIZ", 15f, gray))
+                      addView(card(row("Tự động bấm", sw), acc, row("Đã bấm", cnt)), lp(20))
+                      addView(card(threads, row("Nút cần bấm", field("k2", DEF_KEYS), 1.5f), row("ID nút", field("i", ""), 1.5f)), lp(16))
+                      addView(tv("Bấm xong chờ 1 giây mới bấm tiếp. Nút ▶ không có chữ: bấm “Dò giao diện” để lấy ID rồi điền vào ô ID nút.", 13f, gray).apply { setPadding(d(16), d(8), d(16), 0) }, lp())
+                      addView(card(probe, dmp), lp(16))
+                  }
+                  setContentView(ScrollView(this).apply { setBackgroundColor(bg); addView(col) })
+              }
+
+              override fun onResume() { super.onResume(); hd.post(tick) }
+              override fun onPause() { hd.removeCallbacksAndMessages(null); super.onPause() }
+          }
+          EOF
+      - run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EzAuto-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
