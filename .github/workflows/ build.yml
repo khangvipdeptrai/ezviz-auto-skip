@@ -1,5 +1,10 @@
 name: Build APK
-on: [push, workflow_dispatch]
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -375,7 +380,9 @@ jobs:
           }
           EOF
       - run: gradle assembleDebug --no-daemon
-      - uses: actions/upload-artifact@v4
-        with:
-          name: EzAuto-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+      - name: Phat hanh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk EzAuto.apk
+          gh release create "v${{ github.run_number }}" EzAuto.apk --repo "${{ github.repository }}" --title "EZ Auto v${{ github.run_number }}" --notes "Tải EzAuto.apk rồi cài." --latest
